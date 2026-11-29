@@ -5,13 +5,15 @@ import time
 from urllib.parse import urldefrag, urljoin, urlparse
 from bs4 import BeautifulSoup
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import weasyprint
 
 START_URLS = [
     # Android Kernel, GKI, HAL, Device Tree & Architecture
     "https://source.android.com/docs/core/architecture/kernel",
-    "https://source.android.com/docs/core/architecture/kernel/gki-overview",
-    "https://source.android.com/docs/core/architecture/kernel/build-kernels",
+    "https://source.android.com/docs/core/architecture/kernel/generic-kernel-image",
+    "https://source.android.com/docs/setup/reference/bazel-support",
     "https://source.android.com/docs/core/architecture/dto",
     "https://source.android.com/docs/core/architecture/hal",
     "https://source.android.com/docs/core/architecture",
@@ -52,7 +54,6 @@ DOMAIN_RULES = {
             "kmi",
             "kleaf",
             "bazel",
-            "build-kernels",
             "device-tree",
             "devicetree",
             "dto",
@@ -123,16 +124,24 @@ DOMAIN_RULES = {
             "i2c",
             "spi",
             "drm",
+            "media",
+            "mmc",
+            "phy",
+            "thermal",
+            "mailbox",
+            "interconnect",
         ),
     },
     "android.googlesource.com": {
-        "prefixes": ("/kernel/build",),
-        "keywords": ("kleaf", "bazel", "build", "kernel", "abi", "gki"),
+        "prefixes": ("/kernel/build/+/refs/heads/main/kleaf",),
+        "keywords": ("kleaf", "bazel", "build", "kernel", "abi", "gki", "ddk"),
     },
 }
 
+# Bloqueia traduções, arquiteturas não-ARM e subsistemas de servidor/legados
 BLOCKED_PATH_PATTERNS = re.compile(
-    r"(/translations/|/zh_CN/|/it_IT/|/ja_JP/|/ko_KR/|/sparc/|/s390/|/x86/|/riscv/|/powerpc/|/mips/|/loongarch/)",
+    r"(/translations/|/zh_CN/|/it_IT/|/ja_JP/|/ko_KR/|/sparc/|/s390/|/x86/|/riscv/|/powerpc/|/mips/|/loongarch/"
+    r"|/cxl/|/rapidio/|/acpi/|/infiniband/|/isdn/|/zorro/|/eisa/|/isa/|/firewire/|/parport/|/vme/|/w1/|/xillybus/)",
     re.I,
 )
 
@@ -140,13 +149,28 @@ EXPORT_MODE = "both"  # "md", "pdf" ou "both"
 MAX_PAGES = 450
 PAGES_PER_BATCH = 25
 OUTPUT_DIR = "android_lowlevel_docs"
-DELAY_SECONDS = 0.4
+DELAY_SECONDS = 0.5
 
 HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (compatible; AndroidLowLevelExporter/2.1; +local-study)"
+        "Mozilla/5.0 (compatible; AndroidLowLevelExporter/2.2; +local-study)"
     )
 }
+
+
+def create_http_session() -> requests.Session:
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    retry_strategy = Retry(
+        total=3,
+        backoff_factor=1.5,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"],
+    )
+    adapter = HTTPAdapter(max_retries=retry_strategy)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
 
 
 def is_lowlevel_relevant(parsed_url) -> bool:
@@ -154,6 +178,14 @@ def is_lowlevel_relevant(parsed_url) -> bool:
     path = parsed_url.path.lower()
 
     if host not in DOMAIN_RULES:
+        return False
+
+    # Evita exports brutos do Gitiles (?format=TEXT, ?format=JSON) e parâmetros de busca
+    if parsed_url.query:
+        return False
+
+    # No googlesource, foca apenas em arquivos .md para evitar páginas de listagem de diretório
+    if host == "android.googlesource.com" and not path.endswith(".md"):
         return False
 
     if BLOCKED_PATH_PATTERNS.search(path):
@@ -224,6 +256,13 @@ def clean_soup(html: str) -> tuple[str, BeautifulSoup]:
         title = re.sub(
             r"\s*Stay organized with collections.*$", "", raw_title, flags=re.I
         ).strip()
+        if not title or title.startswith("<no title>"):
+            title_fallback = soup.find("title")
+            title = (
+                title_fallback.get_text(" ", strip=True)
+                if title_fallback
+                else "Sem título"
+            )
     else:
         title = "Sem título"
 
@@ -415,6 +454,7 @@ def crawl_and_export() -> None:
     if EXPORT_MODE in ("pdf", "both"):
         os.makedirs(pdf_dir, exist_ok=True)
 
+    session = create_http_session()
     visited: set[str] = set()
     queue: deque[str] = deque(START_URLS)
     batch: list[tuple[str, str, BeautifulSoup]] = []
@@ -428,7 +468,7 @@ def crawl_and_export() -> None:
 
             visited.add(url)
             try:
-                resp = requests.get(url, headers=HEADERS, timeout=15)
+                resp = session.get(url, timeout=20)
                 resp.raise_for_status()
             except requests.RequestException as exc:
                 print(f"[AVISO] Falha ao baixar {url}: {exc}")
@@ -449,7 +489,9 @@ def crawl_and_export() -> None:
                 batch.clear()
                 batch_idx += 1
 
-            time.sleep(DELAY_SECONDS)
+            # Aplica delay maior no googlesource para evitar rate-limit (HTTP 429)
+            delay = 1.2 if "googlesource.com" in url else DELAY_SECONDS
+            time.sleep(delay)
     except KeyboardInterrupt:
         print("\n[INTERROMPIDO] Salvando o lote parcial coletado até agora...")
 
